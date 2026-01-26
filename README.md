@@ -424,35 +424,7 @@ python3 tools/monitoring/dashboard.py --port 8080
 # Access dashboard at http://localhost:8080
 ```
 
-docs/images/dashboard_preview.png
 
-📈 Future Roadmap
-
-Q2 2024
-
-· Integration of RISC-V architecture optimizations
-· AI/ML model deployment for predictive algorithms
-· Container-native algorithm optimizations
-
-Q3 2024
-
-· Quantum computing algorithm preparations
-· Heterogeneous computing support (CPU/GPU/TPU)
-· Energy-proportional computing optimizations
-
-Q4 2024
-
-· Production deployment guidelines
-· Cloud-native algorithm adaptations
-· Edge computing optimizations
-
-🏆 Performance Records
-
-Algorithm Best Performance Configuration Date
-CFS Task Switch 42 ns Fedora 39, Intel Xeon 2024-01-15
-MGLRU Page Fault 0.9 µs Fedora 39, DDR5 2024-01-20
-BBR Throughput 9.9 Gbps Ubuntu 22.04, 25GbE 2024-01-25
-DNF SAT Solve 1.2 sec (10k pkgs) Fedora 39, 32 cores 2024-01-30
 
 📝 Citation
 
