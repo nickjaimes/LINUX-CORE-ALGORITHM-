@@ -1,0 +1,1153 @@
+COMPREHENSIVE TECHNICAL SPECIFICATION: LINUX CORE ALGORITHMS
+
+Document Version: 2.0 | Date: 2024 | Distribution: Internal/Public
+
+---
+
+1. EXECUTIVE OVERVIEW
+
+1.1 Purpose
+
+This document provides exhaustive technical specifications for core algorithms implemented in modern Linux distributions (Fedora/Ubuntu), covering kernel subsystems, package management, security models, and performance optimization mechanisms.
+
+1.2 Scope
+
+· Linux Kernel 5.x-6.x algorithms
+· Fedora 38+ and Ubuntu 22.04+ implementations
+· Performance-critical subsystems
+· Security and resource management algorithms
+
+1.3 Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    User Space Applications                   │
+├─────────────────────────────────────────────────────────────┤
+│                  System Libraries (glibc)                    │
+├─────────────────────────────────────────────────────────────┤
+│              System Call Interface (SCI)                     │
+├─────────────────────────────────────────────────────────────┤
+│  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌─────────┐        │
+│  │Process  │  │Memory   │  │Filesys  │  │Network  │  ...    │
+│  │Mgmt     │  │Mgmt     │  │Mgmt     │  │Stack    │        │
+│  └─────────┘  └─────────┘  └─────────┘  └─────────┘        │
+│                  Linux Kernel Architecture                   │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+2. KERNEL SCHEDULING ALGORITHMS
+
+2.1 Completely Fair Scheduler (CFS)
+
+2.1.1 Data Structures
+
+```c
+struct sched_entity {
+    struct load_weight    load;           /* for load-balancing */
+    struct rb_node        run_node;
+    struct list_head      group_node;
+    unsigned int          on_rq;
+    u64                   exec_start;
+    u64                   sum_exec_runtime;
+    u64                   vruntime;       /* KEY: virtual runtime */
+    u64                   prev_sum_exec_runtime;
+    /* ... */
+};
+
+struct cfs_rq {
+    struct load_weight    load;
+    unsigned long         nr_running;
+    u64                   min_vruntime;
+    struct rb_root_cached tasks_timeline; /* Red-black tree */
+    /* ... */
+};
+```
+
+2.1.2 Algorithm Specification
+
+```pseudocode
+Algorithm: CFS Task Selection
+Input: Current CPU runqueue (cfs_rq)
+Output: Next task to run
+
+function pick_next_task(cfs_rq):
+    if cfs_rq.nr_running == 0:
+        return NULL
+    
+    // Select leftmost node (smallest vruntime)
+    se = rb_leftmost(cfs_rq.tasks_timeline)
+    
+    // Update accounting
+    se->sum_exec_runtime += delta_exec
+    se->vruntime += calc_delta_fair(delta_exec, se->load.weight)
+    
+    // Maintain min_vruntime for fairness
+    cfs_rq.min_vruntime = max(cfs_rq.min_vruntime, se->vruntime)
+    
+    return se
+
+function calc_delta_fair(delta, weight):
+    // Weighted fair division
+    if weight == NICE_0_LOAD:
+        return delta
+    return delta * NICE_0_LOAD / weight
+```
+
+2.1.3 Time Slicing Parameters
+
+```
+SCHED_NORMAL (Default):
+  - sched_latency_ns: 24,000,000 ns (24ms)
+  - sched_min_granularity_ns: 3,000,000 ns (3ms)
+  - sched_wakeup_granularity_ns: 4,000,000 ns (4ms)
+  
+SCHED_BATCH:
+  - 1.5x longer timeslices
+  - Lower priority for wakeup preemption
+  
+SCHED_IDLE:
+  - Weight: 3 (vs 1024 for nice 0)
+  - Only runs when no other tasks
+```
+
+2.1.4 Load Balancing Algorithm
+
+```c
+// Kernel 6.x load balancer
+struct lb_env {
+    struct sched_domain *sd;
+    struct rq *src_rq;
+    int src_cpu;
+    int dst_cpu;
+    struct cpumask *cpus;
+    enum migration_type migration_type;
+    /* ... */
+};
+
+// Load balancing steps:
+// 1. Update CPU load (PELT - Per Entity Load Tracking)
+// 2. Check imbalance condition
+// 3. Select busiest group
+// 4. Select busiest runqueue
+// 5. Select tasks to move (detach/attach)
+```
+
+2.2 Real-time Schedulers
+
+2.2.1 SCHED_FIFO (First-In-First-Out)
+
+```c
+struct rt_prio_array {
+    DECLARE_BITMAP(bitmap, MAX_RT_PRIO+1); /* include 1 bit for delimiter */
+    struct list_head queue[MAX_RT_PRIO];
+};
+
+// Implementation:
+// - Fixed priority (1-99, higher = higher priority)
+// - No timeslicing
+// - Runs until blocks or preempted by higher priority
+```
+
+2.2.2 SCHED_RR (Round Robin)
+
+```c
+// Same as FIFO but with timeslicing
+// Default quantum: 100ms (CONFIG_RR_INTERVAL)
+// Quantum adjusted via sched_rr_timeslice
+```
+
+2.3 Deadline Scheduler (SCHED_DEADLINE)
+
+2.3.1 Constant Bandwidth Server (CBS)
+
+```c
+struct sched_dl_entity {
+    struct rb_node     rb_node;
+    u64                dl_runtime;      /* maximum runtime per period */
+    u64                dl_deadline;     /* relative deadline */
+    u64                dl_period;       /* separation of two instances */
+    u64                dl_bw;           /* dl_runtime / dl_period */
+    u64                dl_density;      /* dl_runtime / dl_deadline */
+    /* ... */
+};
+
+// Admission Control Test:
+// Σ(dl_runtime_i / dl_period_i) ≤ (m - (m-1) * Umax)
+// where m = number of CPUs, Umax = max utilization
+```
+
+2.3.2 Earliest Deadline First (EDF)
+
+```pseudocode
+Algorithm: EDF Scheduling
+Input: Task set T = {τ₁, τ₂, ..., τₙ}
+       Each τᵢ = (Cᵢ, Dᵢ, Pᵢ) where
+         Cᵢ = Worst-case execution time
+         Dᵢ = Relative deadline
+         Pᵢ = Period
+
+Schedulability Test (Uniprocessor):
+    U = Σ(Cᵢ / Pᵢ) ≤ 1
+    
+At runtime:
+    Always execute task with earliest absolute deadline:
+        abs_deadline = release_time + Dᵢ
+```
+
+---
+
+3. MEMORY MANAGEMENT ALGORITHMS
+
+3.1 Buddy Allocator
+
+3.1.1 Data Structures
+
+```c
+struct free_area {
+    struct list_head    free_list[MIGRATE_TYPES];
+    unsigned long       nr_free;
+};
+
+#define MAX_ORDER 11  // 2^10 * PAGE_SIZE = 4MB blocks
+
+// Zone allocator structure
+struct zone {
+    /* ... */
+    struct free_area    free_area[MAX_ORDER];
+    /* ... */
+};
+```
+
+3.1.2 Allocation Algorithm
+
+```pseudocode
+Algorithm: Buddy Allocation
+Input: order (size = 2^order * PAGE_SIZE)
+Output: Page frame address or NULL
+
+function alloc_pages(order):
+    for current_order = order to MAX_ORDER:
+        if free_area[current_order] not empty:
+            page = remove_page(free_area[current_order])
+            
+            // Split if larger than needed
+            while current_order > order:
+                current_order--
+                buddy = page ^ (1 << (current_order + PAGE_SHIFT))
+                add_page(buddy, free_area[current_order])
+            
+            return page
+    
+    // Try compaction/reclamation
+    perform_memory_reclamation()
+    retry allocation
+```
+
+3.1.3 Free Algorithm
+
+```pseudocode
+Algorithm: Buddy Free
+Input: page, order
+
+function free_pages(page, order):
+    while order < MAX_ORDER:
+        buddy = page ^ (1 << (order + PAGE_SHIFT))
+        
+        if buddy not free or not contiguous:
+            break
+        
+        // Merge with buddy
+        remove_page(buddy, free_area[order])
+        page = min(page, buddy)
+        order++
+    
+    add_page(page, free_area[order])
+```
+
+3.2 Slab Allocator
+
+3.2.1 Per-CPU Cache Structure
+
+```c
+struct kmem_cache {
+    unsigned int size;           /* object size */
+    unsigned int object_size;    /* actual object size */
+    gfp_t flags;                 /* allocation flags */
+    unsigned int num;            /* objects per slab */
+    
+    struct array_cache *cpu_cache[NR_CPUS];
+    struct kmem_list3 *nodelists[MAX_NUMNODES];
+    
+    /* Constructor/destructor */
+    void (*ctor)(void *obj);
+    /* ... */
+};
+
+struct array_cache {
+    unsigned int avail;     /* number of available objects */
+    unsigned int limit;     /* limit of objects */
+    unsigned int batchcount; /* transfer size */
+    void *entry[];          /* array of objects */
+};
+```
+
+3.2.2 Allocation Path
+
+```
+Fast Path (Per-CPU cache):
+    1. Check cpu_cache->avail
+    2. If > 0: return cpu_cache->entry[--avail]
+    3. If == 0: refill from slab
+
+Medium Path (Slab):
+    1. Check partial/full slabs
+    2. Allocate from partial slab
+    3. If no partial slabs: create new slab
+
+Slow Path (Page allocator):
+    1. Allocate pages from buddy
+    2. Create new slab
+    3. Initialize objects
+```
+
+3.3 Page Replacement (LRU)
+
+3.3.1 Multi-Generation LRU (Kernel 6.1+)
+
+```c
+// Generation numbers (4 generations)
+enum lru_gen {
+    LRU_GEN_ANON,    // Anonymous pages
+    LRU_GEN_FILE,    // File pages
+    LRU_GEN_YOUNG,   // Recently accessed
+    LRU_GEN_OLD,     // Old pages
+};
+
+struct lru_gen_struct {
+    struct list_head lists[MAX_NR_GENS][MAX_NR_ZONES][ANON_AND_FILE];
+    unsigned long bitmap[MAX_NR_GENS / BITS_PER_LONG];
+    /* ... */
+};
+```
+
+3.3.2 Page Aging Algorithm
+
+```pseudocode
+Algorithm: Multi-Gen LRU Aging
+Input: Page access bit (from hardware/software)
+
+function lru_gen_age_pages():
+    for each generation from old to young:
+        for each page in generation:
+            if page_accessed(page):
+                // Move to younger generation
+                move_to_gen(page, current_gen + 1)
+                clear_page_accessed(page)
+            else:
+                // Age the page
+                age++
+                if age > aging_threshold:
+                    move_to_gen(page, current_gen - 1)
+    
+    // Reclaim from oldest generation
+    if free_pages < watermark:
+        reclaim_pages(LRU_GEN_OLD, nr_to_reclaim)
+```
+
+3.3.3 Swap Algorithm
+
+```c
+struct swap_info_struct {
+    unsigned long max;      /* extent of swap area */
+    unsigned int pages;     /* number of usable pages */
+    unsigned int inuse_pages; /* number of used pages */
+    unsigned char *swap_map; /* vmalloc'ed array of usage counts */
+    struct block_device *bdev;
+    /* ... */
+};
+
+// Swappiness parameter (0-200):
+// 0: Prefer file cache eviction
+// 60: Default balance
+// 100: Equal preference
+// 200: Prefer anonymous page swapping
+```
+
+---
+
+4. FILESYSTEM ALGORITHMS
+
+4.1 Ext4 Algorithms
+
+4.1.1 Delayed Allocation
+
+```c
+struct ext4_inode_info {
+    /* Delayed allocation structures */
+    struct list_head i_prealloc_list;
+    struct ext4_allocation_request i_prealloc_req;
+    
+    /* Multi-block allocator */
+    unsigned int i_da_metadata_calc_len;
+    unsigned int i_da_metadata_calc_last;
+    /* ... */
+};
+
+// Delayed allocation steps:
+// 1. Data written to page cache
+// 2. Allocation deferred until writeback
+// 3. On writeback: allocate contiguous blocks
+// 4. Update inode and bitmaps
+```
+
+4.1.2 Extent Tree
+
+```c
+struct ext4_extent {
+    __le32  ee_block;    /* first logical block */
+    __le16  ee_len;      /* number of blocks */
+    __le16  ee_start_hi; /* high 16 bits of physical block */
+    __le32  ee_start_lo; /* low 32 bits of physical block */
+};
+
+struct ext4_extent_header {
+    __le16  eh_magic;    /* magic number */
+    __le16  eh_entries;  /* number of entries */
+    __le16  eh_max;      /* capacity of tree */
+    __le16  eh_depth;    /* tree depth */
+    __le32  eh_generation;
+};
+```
+
+4.2 Btrfs Algorithms
+
+4.2.1 Copy-on-Write B-tree
+
+```c
+struct btrfs_root {
+    struct rb_node rb_node;
+    struct extent_buffer *node;
+    struct extent_buffer *commit_root;
+    
+    /* B-tree properties */
+    unsigned int height;
+    u64 bytenr;
+    u64 objectid;
+    
+    /* COW mechanism */
+    struct btrfs_trans_handle *transaction;
+    /* ... */
+};
+
+// Key structure for B-tree items
+struct btrfs_key {
+    __u64 objectid;
+    __u8 type;
+    __u64 offset;
+} __attribute__ ((__packed__));
+```
+
+4.2.2 RAID 5/6 Algorithms
+
+```
+Btrfs RAID5 Implementation:
+  - Stripe size: 64KB default
+  - Parity rotation: Offset-based
+  - Recovery: Reed-Solomon for double parity (RAID6)
+
+Parity Calculation (RAID5):
+  For stripe with n data blocks D₀...Dₙ₋₁:
+    Parity P = D₀ ⊕ D₁ ⊕ ... ⊕ Dₙ₋₁
+  
+RAID6 (Reed-Solomon):
+  Uses Galois Field GF(2⁸) arithmetic
+  Two parity blocks: P and Q
+  Q = Σ (gⁱ ⊗ Dᵢ) for i = 0..n-1
+  where g is generator of GF(256)
+```
+
+4.3 Page Cache Algorithm
+
+```c
+struct address_space {
+    struct inode *host;            /* owner: inode, NULL if anonymous */
+    struct radix_tree_root page_tree; /* tree of all pages */
+    spinlock_t tree_lock;          /* page_tree lock */
+    unsigned long nrpages;         /* number of total pages */
+    /* ... */
+};
+
+// Readahead algorithm (Adaptive Readahead)
+struct file_ra_state {
+    pgoff_t start;                  /* where readahead started */
+    unsigned int size;              /* # of readahead pages */
+    unsigned int async_size;        /* do asynchronous readahead */
+    unsigned int ra_pages;          /* Maximum readahead window */
+    unsigned int mmap_miss;         /* Cache miss stat for mmap */
+    /* ... */
+};
+```
+
+---
+
+5. PACKAGE MANAGEMENT ALGORITHMS
+
+5.1 DNF (Fedora) SAT Solver
+
+5.1.1 Problem Formulation
+
+```python
+# Package dependency as SAT problem
+class PackageSAT:
+    def __init__(self):
+        self.variables = {}      # package -> variable id
+        self.clauses = []        # CNF clauses
+        self.weights = {}        # package weights for optimization
+    
+    def add_dependency(self, pkg, requires):
+        # Convert to CNF: pkg → (req1 ∨ req2 ∨ ...)
+        # Equivalent to: ¬pkg ∨ req1 ∨ req2 ∨ ...
+        clause = [-self.variables[pkg]]
+        clause.extend([self.variables[r] for r in requires])
+        self.clauses.append(clause)
+    
+    def add_conflict(self, pkg1, pkg2):
+        # ¬pkg1 ∨ ¬pkg2
+        self.clauses.append([-self.variables[pkg1], -self.variables[pkg2]])
+```
+
+5.1.2 CDCL Algorithm Implementation
+
+```pseudocode
+Algorithm: Conflict-Driven Clause Learning (CDCL)
+Input: CNF formula F
+Output: SATISFIABLE or UNSATISFIABLE
+
+function cdcl_solve(F):
+    while true:
+        decide_next_branch()          # Choose unassigned variable
+        while true:
+            result = bcp()            # Boolean Constraint Propagation
+            if result == CONFLICT:
+                level = analyze_conflict()
+                if level == 0:
+                    return UNSATISFIABLE
+                backtrack(level)
+                add_learned_clause()
+            else if all_variables_assigned():
+                return SATISFIABLE
+            else:
+                break
+```
+
+5.1.3 Dependency Resolution Steps
+
+```
+1. Parse repository metadata (primary.xml, filelists.xml)
+2. Build SAT problem:
+   - Each package version = boolean variable
+   - Dependencies: pkg → (dep1 ∨ dep2 ∨ ...)
+   - Conflicts: ¬pkg1 ∨ ¬pkg2
+   - Obsoletes: pkg_new → ¬pkg_old
+3. Apply CDCL solver
+4. Minimize cost function (prefer higher versions, keep installed)
+5. Generate transaction
+```
+
+5.2 APT (Ubuntu) Culprit Solver
+
+5.2.1 Algorithm Specification
+
+```pseudocode
+Algorithm: APT Dependency Resolution
+Input: Requested packages R
+Output: Installation plan or error
+
+function apt_solve(R):
+    // Build dependency graph
+    G = build_dependency_graph()
+    
+    // Initial propagation
+    mark_requested(R, G)
+    propagate_requirements(G)
+    
+    // Main resolution loop
+    while conflicts_exist(G):
+        // Find culprit (conflicting package)
+        culprit = find_minimal_culprit(G)
+        
+        if culprit == NULL:
+            return UNSATISFIABLE
+        
+        // Try alternatives
+        alternatives = find_alternatives(culprit)
+        
+        for alt in alternatives:
+            if try_alternative(alt, G):
+                break
+        else:
+            // No alternative found
+            backtrack_last_decision(G)
+    
+    return extract_solution(G)
+```
+
+5.2.2 Scoring System
+
+```python
+class PackageScore:
+    def __init__(self, pkg):
+        self.priority_scores = {
+            'required': 1000,
+            'important': 500,
+            'standard': 100,
+            'optional': 1,
+            'extra': 0
+        }
+        
+        self.version_scores = {
+            'upstream': 100,
+            'debian': 50,
+            'local': 0
+        }
+    
+    def calculate_score(self, pkg):
+        score = 0
+        score += self.priority_scores.get(pkg.priority, 0)
+        score += self.version_scores.get(pkg.origin, 0)
+        
+        # Prefer newer versions
+        score += pkg.version_comparison_score()
+        
+        # Keep installed packages if possible
+        if pkg.is_installed:
+            score += 100
+        
+        return score
+```
+
+5.3 Delta RPM Algorithm (Fedora)
+
+5.3.1 Binary Diff Algorithm
+
+```c
+struct delta_rpm_header {
+    uint32_t magic;                /* 0xc446d4c1 */
+    uint32_t version;              /* format version */
+    uint64_t old_size;             /* size of old package */
+    uint64_t new_size;             /* size of new package */
+    uint32_t seq_len;              /* length of sequence data */
+    /* ... */
+};
+
+// bsdiff algorithm variant
+typedef struct {
+    off_t oldpos, newpos;
+    off_t len;
+} bsdiff_control;
+```
+
+5.3.2 Patching Process
+
+```
+1. Parse delta RPM header
+2. Load old package into memory
+3. Apply sequence of operations:
+   a. COPY: Copy bytes from old file
+   b. ADD: Insert new bytes
+   c. SEEK: Skip in new file
+4. Verify checksums
+5. Write new package
+```
+
+---
+
+6. NETWORK STACK ALGORITHMS
+
+6.1 TCP Congestion Control
+
+6.1.1 CUBIC Algorithm
+
+```c
+// Kernel implementation (net/ipv4/tcp_cubic.c)
+struct bictcp {
+    u32 cnt;            /* increase cwnd by 1 after ACKs */
+    u32 last_max_cwnd;  /* last maximum snd_cwnd */
+    u32 last_cwnd;      /* last snd_cwnd */
+    u32 epoch_start;    /* beginning of an epoch */
+    u32 origin_point;   /* reference point for convex function */
+    u32 bic_K;          /* time to origin point */
+    u32 delay_min;      /* min delay (msec << 3) */
+    /* ... */
+};
+
+// Window growth function
+static inline u32 cubic_convex_equation(struct sock *sk)
+{
+    struct tcp_sock *tp = tcp_sk(sk);
+    struct bictcp *ca = inet_csk_ca(sk);
+    
+    u32 offs = tcp_jiffies32 - ca->epoch_start;
+    u32 delta = (ca->bic_K * HZ) / (1 << 10);  /* 2^10 = 1024 */
+    
+    if (offs < delta) {
+        /* concave region */
+        return (ca->origin_point - offs) >> 10;
+    } else {
+        /* convex region */
+        offs -= delta;
+        return (offs * offs * offs) / (ca->last_max_cwnd << 10);
+    }
+}
+```
+
+6.1.2 BBR (Bottleneck Bandwidth and Round-trip)
+
+```c
+struct bbr {
+    u32     min_rtt_us;        /* min RTT in min_rtt_win_sec window */
+    u32     min_rtt_stamp;     /* timestamp of min_rtt_us */
+    u32     pacing_gain;       /* current pacing gain */
+    u32     cwnd_gain;         /* current cwnd gain */
+    
+    /* Bandwidth estimation */
+    u64     bw_hi;             /* recent delivery rate sample */
+    u64     bw_lo;             /* lower bound of bandwidth estimate */
+    
+    /* State machine */
+    u8      cycle_idx;         /* current index in pacing_gain cycle */
+    u8      mode;              /* STARTUP, DRAIN, PROBE_BW, PROBE_RTT */
+};
+
+// BBR state transitions
+enum bbr_mode {
+    BBR_STARTUP,        /* ramp up sending rate */
+    BBR_DRAIN,          /* drain queue created during STARTUP */
+    BBR_PROBE_BW,       /* cruise, gently up/down, check for more bw */
+    BBR_PROBE_RTT,      /* cut inflight to probe min_rtt */
+};
+```
+
+6.2 Queue Management (FQ-CoDel)
+
+```c
+struct fq_codel_flow {
+    struct sk_buff *head;
+    struct sk_buff *tail;
+    struct list_head flowchain;
+    int deficit;
+    u32 dropped;        /* # of drops (or ECN marks) on this flow */
+    /* ... */
+};
+
+struct codel_params {
+    u32 target;         /* target queue delay (default: 5ms) */
+    u32 interval;       /* sliding minimum window (default: 100ms) */
+    u32 ecn;            /* ECN marking enabled */
+};
+
+struct codel_vars {
+    u32 count;          /* packets dropped since entering drop state */
+    u32 lastcount;      /* count at entry to drop state */
+    bool dropping;      /* whether in dropping state */
+    u32 rec_inv_sqrt;   /* reciprocal sqrt of count (fixed point) */
+    codel_time_t first_above_time; /* when we went above target */
+    codel_time_t drop_next; /* time to drop next packet */
+};
+```
+
+---
+
+7. SECURITY ALGORITHMS
+
+7.1 SELinux (Fedora)
+
+7.1.1 Access Vector Cache (AVC)
+
+```c
+struct avc_entry {
+    u32 ssid;        /* source security identifier */
+    u32 tsid;        /* target security identifier */
+    u16 tclass;      /* target object class */
+    struct av_decision avd;  /* access decision */
+    u32 used;        /* used since last gc */
+    /* ... */
+};
+
+struct avc_node {
+    struct avc_entry ae;
+    struct hlist_node list;  /* hash list */
+    struct rcu_head rhead;
+};
+
+// Hash function for AVC
+static inline u32 avc_hash(u32 ssid, u32 tsid, u16 tclass)
+{
+    return (ssid ^ (tsid<<2) ^ (tclass<<4)) & (AVC_CACHE_SLOTS-1);
+}
+```
+
+7.1.2 Type Enforcement Algorithm
+
+```pseudocode
+Algorithm: SELinux Access Check
+Input: Subject s, Object o, Permission p
+Output: ALLOW or DENY
+
+function selinux_check_permission(s, o, p):
+    // 1. Check AVC cache
+    entry = avc_lookup(s.sid, o.sid, o.class)
+    if entry and entry.avd.has(p):
+        return entry.avd.allowed ? ALLOW : DENY
+    
+    // 2. Compute decision via security server
+    decision = security_compute_av(s.sid, o.sid, o.class, p)
+    
+    // 3. Cache result
+    avc_insert(s.sid, o.sid, o.class, decision)
+    
+    return decision.allowed ? ALLOW : DENY
+
+function security_compute_av(ssid, tsid, tclass, perms):
+    // Walk policy rules (RBAC + TE + MLS)
+    allowed = initial_allow_mask()
+    
+    // Apply type enforcement rules
+    for each rule in TE_rules:
+        if rule.source == ssid and rule.target == tsid:
+            allowed &= rule.perms
+    
+    // Apply role-based rules
+    for each role in subject_roles:
+        allowed &= role_allowed_perms(role, tsid, tclass)
+    
+    // Apply MLS constraints
+    if mls_enabled:
+        allowed &= mls_check(ssid, tsid)
+    
+    return allowed
+```
+
+7.2 AppArmor (Ubuntu)
+
+7.2.1 DFA-based Pattern Matching
+
+```c
+struct aa_dfa {
+    u16 *tables[YYTD_ID_TSIZE];
+    u32 flags;
+    u32 max_ops;
+};
+
+// DFA state table compression (Thompson construction)
+struct table_set {
+    u32 size;
+    u16 *table;
+    u32 high_water;
+};
+
+// Pattern examples:
+//   /home/*/public_html/** rw,
+//   /usr/bin/passwd mr,
+//   capability setuid,
+```
+
+7.3 Kernel Crypto API Algorithms
+
+7.3.1 Algorithm Registration
+
+```c
+struct crypto_alg {
+    const char *cra_name;
+    const char *cra_driver_name;
+    u32 cra_flags;
+    unsigned int cra_blocksize;
+    unsigned int cra_ctxsize;
+    
+    int (*cra_init)(struct crypto_tfm *tfm);
+    void (*cra_exit)(struct crypto_tfm *tfm);
+    
+    union {
+        struct ablkcipher_alg ablkcipher;
+        struct aead_alg aead;
+        struct cipher_alg cipher;
+        struct compress_alg compress;
+        struct rng_alg rng;
+    } cra_u;
+};
+
+// Registered algorithms (Fedora 38):
+// - AES-NI: aesni-intel (hardware accelerated)
+// - SHA: sha1-ssse3, sha256-ssse3, sha512-ssse3
+// - DRBG: drbg_nopr_hmac_sha256
+// - RSA: rsa-generic
+```
+
+---
+
+8. POWER MANAGEMENT ALGORITHMS
+
+8.1 CPU Idle States (C-states)
+
+```c
+struct cpuidle_state {
+    char name[CPUIDLE_NAME_LEN];
+    char desc[CPUIDLE_DESC_LEN];
+    
+    unsigned int exit_latency; /* in microseconds */
+    unsigned int target_residency; /* in microseconds */
+    unsigned int power_usage; /* in milliwatts */
+    unsigned int flags;
+    
+    int (*enter)(struct cpuidle_device *dev,
+                 struct cpuidle_driver *drv,
+                 int index);
+};
+
+// Common C-states (Intel):
+// C0: Active
+// C1: Halt (1µs exit, ~5mW savings)
+// C1E: Enhanced Halt
+// C3: Sleep (50µs exit, ~50mW savings)
+// C6: Deep Power Down (100µs exit, ~100mW savings)
+// C7: Deeper Sleep (200µs exit, ~120mW savings)
+```
+
+8.2 CPU Frequency Scaling
+
+8.2.1 schedutil Governor
+
+```c
+struct sugov_policy {
+    struct cpufreq_policy *policy;
+    struct irq_work irq_work;
+    struct kthread_work work;
+    struct mutex work_lock;
+    struct kthread_worker worker;
+    struct task_struct *thread;
+    
+    /* Frequency scaling parameters */
+    unsigned int next_freq;
+    unsigned int cached_raw_freq;
+    
+    /* Utilization tracking */
+    u64 last_ws;
+    u64 curr_cycles;
+    u64 last_cyc_update_time;
+    unsigned long util;
+    unsigned long max;
+};
+
+// Frequency calculation
+static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+                                  unsigned long util, unsigned long max)
+{
+    struct cpufreq_policy *policy = sg_policy->policy;
+    
+    // Map utilization to frequency
+    freq = (policy->max * util) / max;
+    
+    // Apply constraints
+    freq = clamp_val(freq, policy->min, policy->max);
+    
+    return freq;
+}
+```
+
+---
+
+9. PERFORMANCE MONITORING ALGORITHMS
+
+9.1 Perf Events Subsystem
+
+```c
+struct perf_event {
+    struct list_head        event_entry;
+    struct rb_node          rb_node;
+    struct hlist_node       hlist_entry;
+    
+    /* Hardware/software event details */
+    struct perf_event_attr  attr;
+    u64                     count;
+    u64                     total_time_enabled;
+    u64                     total_time_running;
+    
+    /* Callchain storage */
+    struct perf_callchain_entry *callchain;
+    
+    /* PMU-specific data */
+    struct hw_perf_event    hw;
+};
+
+// Event types:
+// PERF_TYPE_HARDWARE:  CPU cycles, instructions, cache-misses
+// PERF_TYPE_SOFTWARE:  context-switches, page-faults
+// PERF_TYPE_TRACEPOINT: kernel tracepoints
+// PERF_TYPE_HW_CACHE:  L1-dcache-load-misses
+```
+
+9.2 BPF (Berkeley Packet Filter) JIT Compiler
+
+```c
+struct bpf_prog {
+    u16 pages;           /* Number of allocated pages */
+    u16 jited:1,         /* Is our filter JIT'ed? */
+        gpl_compatible:1,/* Is filter GPL compatible? */
+        cb_access:1,     /* Is control block accessed? */
+        dst_needed:1;    /* Do we need dst entry? */
+    enum bpf_prog_type type;
+    
+    u32 len;            /* Number of filter blocks */
+    struct bpf_insn *insnsi;
+    
+    /* JIT compiled image */
+    struct bpf_binary_header *bpf_func;
+    
+    /* ... */
+};
+
+// JIT compilation steps for x86_64:
+// 1. BPF instruction decoding
+// 2. Register allocation
+// 3. x86_64 instruction emission
+// 4. Optimization passes
+// 5. Final code generation
+```
+
+---
+
+10. CONFIGURATION PARAMETERS
+
+10.1 Tunable Kernel Parameters
+
+```bash
+# Fedora (sysctl and kernel command line)
+# /etc/sysctl.d/99-fedora.conf
+
+# Memory management
+vm.swappiness = 60
+vm.vfs_cache_pressure = 100
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10
+
+# Network tuning
+net.core.rmem_max = 134217728
+net.core.wmem_max = 134217728
+net.ipv4.tcp_rmem = 4096 87380 134217728
+net.ipv4.tcp_wmem = 4096 65536 134217728
+net.ipv4.tcp_congestion_control = cubic
+
+# Filesystem
+vm.dirty_writeback_centisecs = 500
+vm.dirty_expire_centisecs = 3000
+```
+
+10.2 Distribution-Specific Optimizations
+
+```bash
+# Ubuntu 22.04 LTS optimizations
+# /etc/default/grub
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash transparent_hugepage=madvise"
+
+# CPU frequency
+GRUB_CMDLINE_LINUX="intel_pstate=active"
+
+# I/O scheduler
+GRUB_CMDLINE_LINUX="scsi_mod.use_blk_mq=1"
+```
+
+---
+
+11. PERFORMANCE BENCHMARKS AND METRICS
+
+11.1 Key Performance Indicators
+
+```
+Memory Subsystem:
+  - Page fault rate: < 100/sec (normal)
+  - Swap usage: < 10% of total RAM
+  - Cache hit ratio: > 90%
+
+CPU Scheduler:
+  - Load average: < (cores * 0.7) for 1m
+  - Context switch rate: < 10,000/sec
+  - CPU steal time (VMs): < 5%
+
+I/O Subsystem:
+  - Await time: < 10ms (spinning), < 50ms (SSD)
+  - Utilization: < 70% sustained
+  - Queue length: < (cores * 2)
+
+Network:
+  - TCP retransmission rate: < 1%
+  - Connection establishment time: < 100ms
+  - Bandwidth utilization: < 80% of capacity
+```
+
+11.2 Monitoring Commands
+
+```bash
+# Comprehensive monitoring script
+#!/bin/bash
+
+# CPU
+mpstat -P ALL 1 1
+pidstat -u 1 1
+
+# Memory
+vmstat -s
+cat /proc/meminfo | grep -E "(MemTotal|MemFree|Buffers|Cached|Swap)"
+
+# I/O
+iostat -xz 1 1
+iotop -o -d 1
+
+# Network
+sar -n DEV 1 1
+ss -s
+
+# Scheduler
+cat /proc/sched_debug | grep -A 30 "cfs_rq"
+
+# Perf events
+perf stat -e cycles,instructions,cache-references,cache-misses,bus-cycles $COMMAND
+```
+
+---
+
+12. REFERENCES
+
+1. Linux Kernel Source (kernel.org)
+2. Fedora Project Documentation
+3. Ubuntu Server Guide
+4. "Understanding the Linux Kernel" by Daniel P. Bovet
+5. "Linux System Programming" by Robert Love
+6. Kernel documentation: /usr/src/linux/Documentation/
+
+---
+
+13. REVISION HISTORY
+
+Version Date Changes
+1.0 2023-10-01 Initial draft
+1.1 2023-11-15 Added BBR and FQ-CoDel
+2.0 2024-01-20 Comprehensive algorithm specs
+
+---
+
+APPENDIX A: ALGORITHM COMPLEXITY ANALYSIS
+
+Algorithm Time Complexity Space Complexity Notes
+CFS Pick Next O(log n) O(n) Red-black tree operations
+Buddy Allocation O(log MAX_ORDER) O(1) Worst-case splits
+Page Cache Lookup O(log n) O(n) Radix tree indexed by page
+SAT Solving (DNF) O(1.3^n) worst-case O(n+m) n=vars, m=clauses
+TCP CUBIC O(1) O(1) Constant-time updates
+SELinux AVC Lookup O(1) avg O(n) Hash table with chaining
+Btrfs B-tree Search O(log n) O(1) Balanced tree
+
+---
+
+END OF DOCUMENT
