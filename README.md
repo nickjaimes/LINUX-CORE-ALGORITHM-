@@ -466,3 +466,14 @@ This project is licensed under the Creative Commons Attribution-ShareAlike 4.0 I
 "Measuring programming progress by lines of code is like measuring aircraft building progress by weight." – Bill Gates
 
 </div>
+
+## Index
+
+The contents of this repository, in reading order:
+
+1. `INTRODUCTION`
+2. `TECHNICAL WHITEPAPER`
+3. `WHITEPAPER.md`
+4. `TECHNICAL SPECIFICATIONS`
+
+*Companion images: `0BF48567-5A96-4ECE-AF55-E13D4DCF70B6.png`, `6BD5991A-FAC1-404C-A901-9E350D7408AA.png`, `C6BA1DE4-8780-4F82-8837-AC0888CD67C8.png`.*
